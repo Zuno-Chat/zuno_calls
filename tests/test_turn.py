@@ -9,7 +9,7 @@ from zuno_calls.backends.cloudflare.turn import ROUTES, TurnHandler
 from zuno_calls.config import CloudflareConfig
 from zuno_calls.ratelimit import RateLimiter
 from zuno_calls.resource import Call, ZunoResource
-from zuno_calls.upstream import TURN_RETRY
+from zuno_calls.upstream import SAFE_RETRY
 
 CFG = CloudflareConfig(
     app_id="APP",
@@ -40,7 +40,7 @@ async def test_mints_with_config_ttl_and_relays():
         "Content-Type": "application/json",
     }
     assert json.loads(sent["body"]) == {"ttl": 1800}
-    assert (sent["api"], sent["retry"]) == ("turn", TURN_RETRY)
+    assert (sent["api"], sent["retry"]) == ("turn", SAFE_RETRY)
     # The mint gets its own, shorter per-attempt deadline than the SFU relay.
     assert sent["timeout"] == 5.0
 

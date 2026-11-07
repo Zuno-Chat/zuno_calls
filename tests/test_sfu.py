@@ -20,6 +20,7 @@ from twisted.internet.defer import Deferred, ensureDeferred, succeed
 from twisted.internet.task import deferLater
 
 from zuno_calls.backends.cloudflare.sfu import ROUTES, SFUHandler
+from zuno_calls.cap import CallCap
 from zuno_calls.config import CloudflareConfig
 from zuno_calls.ratelimit import RateLimiter
 from zuno_calls.removal import Removals, RemoveHandler
@@ -45,12 +46,13 @@ reactor: Any = _reactor  # the reactor module has no usable static type
 def make(upstream, api=None, cap=6, clock=lambda: 0.0, now_ms=NOW_MS, wall_clock=None):
     api = as_api(api or FakeModuleApi())
     wall_clock = wall_clock or (lambda: now_ms / 1000)
+    removals = Removals(api, wall_clock=wall_clock)
     return SFUHandler(
         CFG,
         as_upstream(upstream),
         api,
-        cap,
-        Removals(api, wall_clock=wall_clock),
+        CallCap(api, cap, removals, clock=clock, wall_clock=wall_clock),
+        removals,
         clock=clock,
         wall_clock=wall_clock,
     )
@@ -369,14 +371,14 @@ async def test_a_reservation_lasts_sixty_seconds():
 
 @pytest_twisted.ensureDeferred
 async def test_expired_reservations_are_purged(monkeypatch):
-    monkeypatch.setattr("zuno_calls.backends.cloudflare.sfu._PURGE_FLOOR", 2)
+    monkeypatch.setattr("zuno_calls.cap._PURGE_FLOOR", 2)
     api = room(ALICE)
     now = [0.0]
     handler = make(FakeUpstream(), api, clock=lambda: now[0])
     await handler(opening(query={"room_id": ROOM, "call_id": "a"}))
     now[0] = 60.0
     await handler(opening(query={"room_id": ROOM, "call_id": "b"}))
-    assert list(handler._reservations) == [(ROOM, "b")]
+    assert list(handler._cap._reservations) == [(ROOM, "b")]
 
 
 @pytest.mark.parametrize("membership", ["leave", "invite", "ban", None])

@@ -148,6 +148,7 @@ def test_max_call_participants_is_refused_with_every_other_problem(bad):
         ({"cloudflare": {**FULL["cloudflare"], "turn_timeout": 0}}, ["turn_timeout"]),
         ({"cloudflare": {**FULL["cloudflare"], "turn_credential_ttl": 0}}, ["turn_credential_ttl"]),
         ({"cloudflare": {**FULL["cloudflare"], "base_url": "cf.test"}}, ["base_url"]),
+        ({"cloudflare": {**FULL["cloudflare"], "base_url": "https://"}}, ["base_url"]),
         ({**FULL, "rate_limit": {"per_second": 0, "burst": 0}}, ["per_second", "burst"]),
         ({**FULL, "rate_limit": {"per_second": float("nan")}}, ["per_second"]),
         ({"cloudflare": {**FULL["cloudflare"], "timeout": float("nan")}}, ["timeout"]),
@@ -193,3 +194,81 @@ def test_parse_duration(value, seconds):
 def test_parse_duration_rejects(value):
     with pytest.raises(ValueError):
         parse_duration(value)
+
+
+LIVEKIT = {"livekit": {"url": "wss://lk.test", "api_key": "key", "api_secret": "s3cret"}}
+
+
+def test_a_livekit_section_and_its_defaults():
+    cfg = parse_config(LIVEKIT)
+    lk = cfg.livekit
+    assert lk is not None
+    assert (lk.url, lk.api_key, lk.api_secret, lk.api_url) == (
+        "wss://lk.test",
+        "key",
+        "s3cret",
+        "https://lk.test",
+    )
+    assert (cfg.cloudflare, cfg.provider) == (None, "livekit")
+
+
+def test_livekit_overrides_and_its_secret_from_a_file(tmp_path):
+    (tmp_path / "secret").write_text("s3cret\n")
+    cfg = parse_config(
+        {
+            "livekit": {
+                "url": "wss://lk.test/rtc/",
+                "api_key": "key",
+                "api_secret_path": str(tmp_path / "secret"),
+                "api_url": "http://livekit:7880/",
+            }
+        }
+    )
+    assert cfg.livekit is not None
+    assert (cfg.livekit.url, cfg.livekit.api_secret, cfg.livekit.api_url) == (
+        "wss://lk.test/rtc",
+        "s3cret",
+        "http://livekit:7880",
+    )
+
+
+def test_the_provider_is_the_only_section_configured():
+    assert parse_config(FULL).provider == "cloudflare"
+    assert parse_config(LIVEKIT).provider == "livekit"
+    assert parse_config({}).provider is None
+    assert parse_config({**FULL, "provider": "cloudflare"}).provider == "cloudflare"
+
+
+@pytest.mark.parametrize("provider", ["cloudflare", "livekit"])
+def test_with_both_sections_the_provider_setting_picks_one(provider):
+    cfg = parse_config({**FULL, **LIVEKIT, "provider": provider})
+    assert cfg.provider == provider
+    assert cfg.cloudflare is not None and cfg.livekit is not None
+
+
+@pytest.mark.parametrize(
+    "bad, fragments",
+    [
+        ({**FULL, **LIVEKIT}, ["provider must name cloudflare or livekit"]),
+        ({**FULL, "provider": "livekit"}, ["provider livekit has no livekit section"]),
+        ({"provider": "cloudflare"}, ["provider cloudflare has no cloudflare section"]),
+        ({**FULL, "provider": "jitsi"}, ["provider must be cloudflare or livekit"]),
+        ({"livekit": {**LIVEKIT["livekit"], "url": "https://lk.test"}}, ["livekit: url"]),
+        ({"livekit": {**LIVEKIT["livekit"], "url": "ws://lk.test"}}, ["livekit: url"]),
+        ({"livekit": {**LIVEKIT["livekit"], "url": "wss://"}}, ["livekit: url"]),
+        ({"livekit": {**LIVEKIT["livekit"], "api_url": "lk.test"}}, ["livekit: api_url"]),
+        ({"livekit": {**LIVEKIT["livekit"], "api_key": ""}}, ["livekit: api_key"]),
+        (
+            {"livekit": {**LIVEKIT["livekit"], "api_secret_path": "/x"}},
+            ["livekit: set exactly one of api_secret and api_secret_path"],
+        ),
+        ({"livekit": {**LIVEKIT["livekit"], "extra": 1}}, ["livekit: unknown key 'extra'"]),
+        ({"livekit": "nope"}, ["livekit must be a map"]),
+    ],
+)
+def test_every_livekit_and_provider_problem_is_reported(bad, fragments):
+    with pytest.raises(ConfigError) as exc:
+        parse_config(bad)
+    message = str(exc.value)
+    for fragment in fragments:
+        assert fragment in message

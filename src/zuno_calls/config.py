@@ -30,6 +30,10 @@ _CLOUDFLARE_KEYS = {
     "timeout",
     "turn_timeout",
 }
+_LIVEKIT_KEYS = {"url", "api_key", "api_secret", "api_secret_path", "api_url"}
+PROVIDERS = ("cloudflare", "livekit")
+_WSS_URL = re.compile(r"wss://[^/?#\s]+(/[^?#\s]*)?")
+_HTTP_URL = re.compile(r"https?://[^/?#\s]+(/[^?#\s]*)?")
 
 
 @dataclass(frozen=True)
@@ -45,6 +49,14 @@ class CloudflareConfig:
 
 
 @dataclass(frozen=True)
+class LiveKitConfig:
+    url: str
+    api_key: str
+    api_secret: str
+    api_url: str
+
+
+@dataclass(frozen=True)
 class RateLimitConfig:
     per_second: float = 5.0
     burst: int = 10
@@ -55,6 +67,8 @@ class Config:
     cloudflare: CloudflareConfig | None
     rate_limit: RateLimitConfig
     max_call_participants: int = 6
+    livekit: LiveKitConfig | None = None
+    provider: str | None = None
 
 
 def parse_duration(value: object) -> float:
@@ -77,16 +91,41 @@ def parse_config(raw: object) -> Config:
         raw = {}
     if not isinstance(raw, dict):
         raise ConfigError("zuno_calls: config must be a map")
-    known = {"cloudflare", "rate_limit", "max_call_participants"}
+    known = {"cloudflare", "livekit", "provider", "rate_limit", "max_call_participants"}
     errors = [f"unknown key {key!r}" for key in sorted(set(raw) - known)]
     cloudflare = _parse_cloudflare(raw["cloudflare"], errors) if "cloudflare" in raw else None
+    livekit = _parse_livekit(raw["livekit"], errors) if "livekit" in raw else None
+    provider = _provider(raw, errors)
     rate_limit = _parse_rate_limit(raw.get("rate_limit"), errors)
     cap = raw.get("max_call_participants", Config.max_call_participants)
     if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
         errors.append("max_call_participants must be an integer of at least 1")
     if errors:
         raise ConfigError("zuno_calls: " + "; ".join(errors))
-    return Config(cloudflare=cloudflare, rate_limit=rate_limit, max_call_participants=cap)
+    return Config(
+        cloudflare=cloudflare,
+        rate_limit=rate_limit,
+        max_call_participants=cap,
+        livekit=livekit,
+        provider=provider,
+    )
+
+
+def _provider(raw: dict[str, Any], errors: list[str]) -> str | None:
+    configured = [p for p in PROVIDERS if p in raw]
+    if "provider" not in raw:
+        if len(configured) > 1:
+            errors.append("provider must name cloudflare or livekit when both are configured")
+            return None
+        return configured[0] if configured else None
+    provider = raw["provider"]
+    if provider not in PROVIDERS:
+        errors.append("provider must be cloudflare or livekit")
+        return None
+    if provider not in configured:
+        errors.append(f"provider {provider} has no {provider} section")
+        return None
+    return str(provider)
 
 
 def _parse_cloudflare(section: Any, errors: list[str]) -> CloudflareConfig | None:
@@ -96,12 +135,12 @@ def _parse_cloudflare(section: Any, errors: list[str]) -> CloudflareConfig | Non
     before = len(errors)
     for key in sorted(set(section) - _CLOUDFLARE_KEYS):
         errors.append(f"cloudflare: unknown key {key!r}")
-    app_id = _required_str(section, "app_id", errors)
-    turn_key_id = _required_str(section, "turn_key_id", errors)
-    app_secret = _secret(section, "app_secret", errors)
-    turn_api_token = _secret(section, "turn_api_token", errors)
-    base_url = section.get("base_url", DEFAULT_BASE_URL)
-    if not isinstance(base_url, str) or not base_url.startswith(("http://", "https://")):
+    app_id = _required_str("cloudflare", section, "app_id", errors)
+    turn_key_id = _required_str("cloudflare", section, "turn_key_id", errors)
+    app_secret = _secret("cloudflare", section, "app_secret", errors)
+    turn_api_token = _secret("cloudflare", section, "turn_api_token", errors)
+    base_url = _url(section.get("base_url", DEFAULT_BASE_URL), _HTTP_URL)
+    if base_url is None:
         errors.append("cloudflare: base_url must be an http(s) URL")
         base_url = DEFAULT_BASE_URL
     ttl = _duration(section, "turn_credential_ttl", CloudflareConfig.turn_credential_ttl, errors)
@@ -123,44 +162,75 @@ def _parse_cloudflare(section: Any, errors: list[str]) -> CloudflareConfig | Non
         app_secret=app_secret,
         turn_key_id=turn_key_id,
         turn_api_token=turn_api_token,
-        base_url=base_url.rstrip("/"),
+        base_url=base_url,
         turn_credential_ttl=ttl,
         timeout=timeout,
         turn_timeout=turn_timeout,
     )
 
 
-def _required_str(section: dict[str, Any], key: str, errors: list[str]) -> str | None:
+def _parse_livekit(section: Any, errors: list[str]) -> LiveKitConfig | None:
+    if not isinstance(section, dict):
+        errors.append("livekit must be a map")
+        return None
+    before = len(errors)
+    for key in sorted(set(section) - _LIVEKIT_KEYS):
+        errors.append(f"livekit: unknown key {key!r}")
+    url = _url(section.get("url"), _WSS_URL)
+    if url is None:
+        errors.append("livekit: url must be a wss:// URL")
+    api_key = _required_str("livekit", section, "api_key", errors)
+    api_secret = _secret("livekit", section, "api_secret", errors)
+    api_url = _url(section.get("api_url"), _HTTP_URL)
+    if "api_url" in section and api_url is None:
+        errors.append("livekit: api_url must be an http(s) URL")
+    if len(errors) > before or url is None or api_key is None or api_secret is None:
+        return None
+    return LiveKitConfig(
+        url=url,
+        api_key=api_key,
+        api_secret=api_secret,
+        api_url=api_url or "https://" + url.removeprefix("wss://"),
+    )
+
+
+def _url(value: object, pattern: re.Pattern[str]) -> str | None:
+    if isinstance(value, str) and pattern.fullmatch(value):
+        return value.rstrip("/")
+    return None
+
+
+def _required_str(name: str, section: dict[str, Any], key: str, errors: list[str]) -> str | None:
     value = section.get(key)
     if not isinstance(value, str) or not value.strip():
-        errors.append(f"cloudflare: {key} must be a non-empty string")
+        errors.append(f"{name}: {key} must be a non-empty string")
         return None
     return value.strip()
 
 
-def _secret(section: dict[str, Any], key: str, errors: list[str]) -> str | None:
+def _secret(name: str, section: dict[str, Any], key: str, errors: list[str]) -> str | None:
     """Exactly one of ``key`` (inline) or ``key_path`` (file, one trailing newline dropped)."""
     inline, path = section.get(key), section.get(f"{key}_path")
     if (inline is None) == (path is None):
-        errors.append(f"cloudflare: set exactly one of {key} and {key}_path")
+        errors.append(f"{name}: set exactly one of {key} and {key}_path")
         return None
     if inline is not None:
         if not isinstance(inline, str) or not inline:
-            errors.append(f"cloudflare: {key} must be a non-empty string")
+            errors.append(f"{name}: {key} must be a non-empty string")
             return None
         return inline
     if not isinstance(path, str) or not path:
-        errors.append(f"cloudflare: {key}_path must be a file path")
+        errors.append(f"{name}: {key}_path must be a file path")
         return None
     try:
         text = Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
-        errors.append(f"cloudflare: {key}_path: {e}")
+        errors.append(f"{name}: {key}_path: {e}")
         return None
     if text.endswith("\n"):
         text = text[:-1]
     if not text:
-        errors.append(f"cloudflare: {key}_path: {path} is empty")
+        errors.append(f"{name}: {key}_path: {path} is empty")
         return None
     return text
 

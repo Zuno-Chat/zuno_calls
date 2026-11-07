@@ -8,6 +8,7 @@ overridable so two runs can share a machine.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -37,6 +38,8 @@ SYNAPSE = f"http://127.0.0.1:{SYNAPSE_PORT}"
 SFU = f"{SYNAPSE}/_synapse/client/zuno/calls/cloudflare/sessions"
 TURN = f"{SYNAPSE}/_synapse/client/zuno/calls/cloudflare/turn/credentials"
 REMOVE = f"{SYNAPSE}/_synapse/client/zuno/calls/remove"
+CONFIG = f"{SYNAPSE}/_synapse/client/zuno/calls/config"
+LIVEKIT_TOKEN = f"{SYNAPSE}/_synapse/client/zuno/calls/livekit/token"
 SHARED_SECRET = "e2e-registration-secret"
 
 HOMESERVER = f"""\
@@ -62,6 +65,12 @@ modules:
   - module: zuno_calls.ZunoCalls
     config:
       max_call_participants: 1
+      provider: cloudflare
+      livekit:
+        url: wss://livekit.e2e
+        api_key: LKKEY
+        api_secret: LKSECRET
+        api_url: http://127.0.0.1:{STUB_PORT}
       cloudflare:
         app_id: APP
         app_secret: SECRET
@@ -76,19 +85,21 @@ modules:
 
 class Stub(BaseHTTPRequestHandler):
     seen: list[dict] = []
+    livekit: list[dict] = []
 
     def _answer(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length)
-        Stub.seen.append(
-            {
-                "method": self.command,
-                "path": self.path,
-                "authorization": self.headers.get("Authorization"),
-                "body": body,
-            }
-        )
-        if self.path.endswith("/generate-ice-servers"):
+        request = {
+            "method": self.command,
+            "path": self.path,
+            "authorization": self.headers.get("Authorization"),
+            "body": body,
+        }
+        (Stub.livekit if self.path.startswith("/twirp/") else Stub.seen).append(request)
+        if self.path.startswith("/twirp/"):
+            payload = b"{}"
+        elif self.path.endswith("/generate-ice-servers"):
             payload = (
                 b'{"iceServers":[{"urls":["turn:turn.example:3478"],'
                 b'"username":"u","credential":"c"}]}'
@@ -287,6 +298,54 @@ def test_a_removed_member_cannot_rejoin(token):
         {"errcode": "IM.ZUNO.CALL_REMOVED", "error": "Removed from this call"},
     )
     assert Stub.seen == []
+
+
+def test_config_names_the_provider(token):
+    assert http("GET", CONFIG, token=register_user("erin")) == (200, {"provider": "cloudflare"})
+
+
+def _claims(jwt: str) -> dict:
+    payload = jwt.split(".")[1]
+    claims: dict = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    return claims
+
+
+def test_a_livekit_token_and_a_removal_from_its_room(token):
+    frank, grace = register_user("frank"), register_user("grace")
+    status, created = http(
+        "POST",
+        f"{SYNAPSE}/_matrix/client/v3/createRoom",
+        {"preset": "public_chat", "power_level_content_override": {"events": {"m.call.member": 0}}},
+        token=frank,
+    )
+    assert status == 200, created
+    room_id = created["room_id"]
+    room = f"{SYNAPSE}/_matrix/client/v3/rooms/{quote(room_id, safe='')}"
+    assert http("POST", f"{room}/join", {}, token=grace)[0] == 200
+    live = {"call_id": "c3", "device_id": "D", "expires_ts": int(time.time() * 1000) + 3_600_000}
+    status, _ = http(
+        "PUT",
+        f"{room}/state/m.call.member/{quote('@grace:e2e')}",
+        {"memberships": [live]},
+        token=grace,
+    )
+    assert status == 200
+    query = f"?room_id={quote(room_id, safe='')}&call_id=c3"
+    status, minted = http("POST", LIVEKIT_TOKEN + query, token=grace)
+    assert (status, minted["url"]) == (200, "wss://livekit.e2e")
+    claims = _claims(minted["token"])
+    assert (claims["iss"], claims["video"]["roomJoin"]) == ("LKKEY", True)
+    Stub.livekit.clear()
+    assert http("POST", REMOVE + query, {"user_id": "@grace:e2e"}, token=frank) == (200, {})
+    removals = [s for s in Stub.livekit if s["path"].endswith("/RemoveParticipant")]
+    assert [(s["path"], json.loads(s["body"])) for s in removals] == [
+        (
+            "/twirp/livekit.RoomService/RemoveParticipant",
+            {"room": claims["video"]["room"], "identity": claims["sub"]},
+        )
+    ]
+    status, body = http("POST", LIVEKIT_TOKEN + query, token=grace)
+    assert (status, body["errcode"]) == (403, "IM.ZUNO.CALL_REMOVED")
 
 
 # burst 3 against 6 attempts: the margin holds whether or not earlier tests spent tokens.

@@ -6,7 +6,7 @@ import pytest_twisted
 from conftest import FakeEvent, FakeModuleApi, as_api, expect_error, sample
 from synapse.module_api.errors import Codes
 
-from zuno_calls.removal import Removals, RemoveHandler
+from zuno_calls.removal import CutOffFailed, Removals, RemoveHandler
 from zuno_calls.resource import Call
 
 ROOM = "!room:zuno.chat"
@@ -214,4 +214,23 @@ async def test_a_failed_first_load_is_tried_again():
     removals = Removals(as_api(api))
     await removals.load()
     await removals.add(PLACE, MEMBER, MOD)
+    assert removals.has(PLACE, MEMBER)
+
+
+@pytest_twisted.ensureDeferred
+async def test_every_backend_cuts_off_before_one_failure_answers_503():
+    api = room()
+    removals = Removals(as_api(api), wall_clock=lambda: NOW_MS / 1000)
+    cut: list[str] = []
+
+    async def failing(place, user_id):
+        cut.append("failing")
+        raise CutOffFailed()
+
+    async def working(place, user_id):
+        cut.append("working")
+
+    handler = RemoveHandler(as_api(api), removals, [failing, working])
+    await expect_error(handler, remove(MOD, MEMBER), 503, Codes.UNKNOWN)
+    assert cut == ["failing", "working"]
     assert removals.has(PLACE, MEMBER)

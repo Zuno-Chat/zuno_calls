@@ -1,4 +1,4 @@
-"""Outbound HTTP to Cloudflare.
+"""Outbound HTTP to Cloudflare and LiveKit.
 
 Own Agent and connection pool, never ``api.http_client``: that one has a
 fixed 60 s timeout and shares its pool with Synapse's identity, preview and
@@ -61,7 +61,7 @@ class RetryPolicy:
 
 
 NO_RETRY = RetryPolicy()
-TURN_RETRY = RetryPolicy(retries=2, base_delay=0.1)
+SAFE_RETRY = RetryPolicy(retries=2, base_delay=0.1)
 
 
 @dataclass(frozen=True)

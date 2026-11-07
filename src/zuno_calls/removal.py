@@ -17,6 +17,7 @@ from synapse.module_api.errors import Codes, SynapseError
 
 from .metrics import REMOVALS, REMOVED_REFUSALS
 from .resource import Call, Place, Reply, Route, json_object, parse_place
+from .store import MAX_AGE_MS, first_read
 
 ROUTES: tuple[Route, ...] = (("POST", ()),)
 
@@ -25,8 +26,6 @@ CALL_REMOVED_DESCRIPTION = "Removed from this call"
 
 CutOff = Callable[[Place, str], Awaitable[None]]
 
-# A record goes once a read finds its call over; this bounds the ones never read again.
-MAX_AGE_MS = 7 * 24 * 3600 * 1000
 _USER_ID = re.compile(r"@[^:\s]+:\S+")
 # Room versions outside the numbered line: where the create event's sender is
 # the creator (MSC2175, numbered from 11) and where creators outrank every
@@ -44,20 +43,14 @@ _TABLE = """CREATE TABLE IF NOT EXISTS zuno_calls_removals (
 )"""
 
 
+class CutOffFailed(Exception):
+    pass
+
+
 def refusal(route: str) -> SynapseError:
     """The whole request refused because its sender was removed from the call."""
     REMOVED_REFUSALS.labels(route, "request").inc()
     return SynapseError(403, CALL_REMOVED_DESCRIPTION, CALL_REMOVED)
-
-
-async def first_read[T](api: ModuleApi, desc: str, func: Callable[..., T], *args: Any) -> T:
-    """A table's first read in this process, which also creates it."""
-    try:
-        return await api.run_db_interaction(desc, func, *args)
-    except Exception:
-        # The very first reads racing on Postgres: the loser's CREATE TABLE
-        # fails once the winner's commits, and the table is there after.
-        return await api.run_db_interaction(desc, func, *args)
 
 
 def _load(txn: Any, oldest: int) -> list[tuple[str, str, str]]:
@@ -117,6 +110,7 @@ class Removals:
 
     async def admit(self, place: Place, user_id: str, call_live: bool, route: str) -> None:
         """Refuses a removed user an open in the call; a call none is live in ends its records."""
+        await self.load()
         if not call_live:
             await self.end(place)
         elif self.has(place, user_id):
@@ -194,6 +188,13 @@ class RemoveHandler:
         # failed cut-off below leaves the record for the retry to finish.
         await self._removals.add(place, target, call.user_id)
         REMOVALS.inc()
+        failed = False
         for cut_off in self._cut_offs:
-            await cut_off(place, target)
+            try:
+                await cut_off(place, target)
+            except CutOffFailed:
+                failed = True
+        if failed:
+            # The record stands and its refusals hold; the moderator's retry finishes the cut-off.
+            raise SynapseError(503, "Could not cut the removed user off yet", Codes.UNKNOWN)
         return Reply(200, "application/json", b"{}")

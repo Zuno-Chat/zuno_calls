@@ -11,7 +11,6 @@ blindly retry-safe.
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import time
@@ -23,10 +22,21 @@ from synapse.module_api import ModuleApi, make_deferred_yieldable
 from synapse.module_api.errors import Codes, SynapseError
 from twisted.internet.task import deferLater
 
+from ...cap import RESERVATION_SECONDS, CallCap, memberships
 from ...config import CloudflareConfig
-from ...metrics import CALL_FULL, REMOVED_REFUSALS
-from ...removal import CALL_REMOVED, CALL_REMOVED_DESCRIPTION, Removals, first_read, refusal
-from ...resource import SESSION_ID, Call, Place, Reply, Route, json_object, parse_place
+from ...metrics import REMOVED_REFUSALS
+from ...removal import CALL_REMOVED, CALL_REMOVED_DESCRIPTION, CutOffFailed, Removals, refusal
+from ...resource import (
+    SESSION_ID,
+    Call,
+    Place,
+    Reply,
+    Route,
+    json_bytes,
+    json_object,
+    parse_place,
+)
+from ...store import MAX_AGE_MS, first_read
 from ...upstream import NO_RETRY, Upstream, UpstreamResponse, UpstreamUnavailable
 
 ROUTES: tuple[Route, ...] = (
@@ -95,14 +105,7 @@ _PLAIN_TOKEN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 # Sessions are in Synapse's database too, so a restart forgets none: a
 # forgotten session would be out of a removal's reach.
 _SESSIONS_PER_USER = 32
-# Older sessions are long dead.
-_MAX_SESSION_AGE_MS = 7 * 24 * 3600 * 1000
 
-# A joiner's m.call.member lands only after its session opens and its tracks
-# publish, so each open holds a place in the call this long.
-_RESERVATION_SECONDS = 60.0
-# Below this many calls a purge is not worth the scan.
-_PURGE_FLOOR = 64
 # Closing a session's tracks first waits out its requests already in flight,
 # which could still add one, checking this often.
 _DRAIN_SECONDS = 0.05
@@ -151,25 +154,6 @@ def _session_id(body: bytes) -> str | None:
     return session_id if isinstance(session_id, str) else None
 
 
-def _entries(content: Mapping[str, Any], call_id: str) -> list[Mapping[str, Any]]:
-    memberships = content.get("memberships")
-    # Synapse may hand content over frozen, lists as tuples.
-    if not isinstance(memberships, (list, tuple)):
-        return []
-    return [m for m in memberships if isinstance(m, Mapping) and m.get("call_id") == call_id]
-
-
-def _live(content: Mapping[str, Any], call_id: str, now_ms: float) -> bool:
-    return any(
-        isinstance(m.get("expires_ts"), int) and m["expires_ts"] > now_ms
-        for m in _entries(content, call_id)
-    )
-
-
-def _dumps(content: object) -> bytes:
-    return json.dumps(content, separators=(",", ":")).encode()
-
-
 def _answer(response: UpstreamResponse) -> dict[str, Any] | None:
     """A successful answer's JSON object; None for a failure, even one Cloudflare sent as 2xx."""
     content = json_object(response.body) if 200 <= response.status < 300 else None
@@ -198,7 +182,7 @@ def _with_refusals(
         return Reply.relay(response)
     for index, entry in refused:
         content[pull.entries].insert(index, entry)
-    return Reply(response.status, response.content_type, _dumps(content))
+    return Reply(response.status, response.content_type, json_bytes(content))
 
 
 class SFUHandler:
@@ -207,7 +191,7 @@ class SFUHandler:
         cfg: CloudflareConfig,
         upstream: Upstream,
         api: ModuleApi,
-        max_participants: int,
+        cap: CallCap,
         removals: Removals,
         *,
         clock: Callable[[], float] = time.monotonic,
@@ -217,7 +201,7 @@ class SFUHandler:
         self._authorization = f"Bearer {cfg.app_secret}"
         self._upstream = upstream
         self._api = api
-        self._max = max_participants
+        self._cap = cap
         self._removals = removals
         self._clock = clock
         self._wall_clock = wall_clock
@@ -228,9 +212,6 @@ class SFUHandler:
         self._closing: set[str] = set()
         self._retry_at: dict[str, tuple[int, float]] = {}
         self._busy: dict[str, set[object]] = {}  # session_id -> requests in flight to Cloudflare
-        # Opens not yet visible as m.call.member: place -> user_id -> monotonic open time.
-        self._reservations: dict[Place, dict[str, float]] = {}
-        self._purge_at = _PURGE_FLOOR
 
     async def __call__(self, call: Call) -> Reply:
         for segment in call.segments:
@@ -257,9 +238,9 @@ class SFUHandler:
             content, refused = self._screen(call, place, route, pull)
             if refused and not content[pull.entries]:
                 answer = {pull.entries: [e for _, e in refused]}
-                return Reply(200, "application/json", _dumps(answer))
+                return Reply(200, "application/json", json_bytes(answer))
             # Relayed as parsed, so Cloudflare pulls exactly what was checked.
-            body = _dumps(content)
+            body = json_bytes(content)
         # No await between the checks above and this count: closing waits for
         # every request counted here, and every later one is refused above.
         request = object()
@@ -294,7 +275,7 @@ class SFUHandler:
         """Reads the sessions once per process; every other method needs them read."""
         if self._loaded:
             return
-        oldest = int(self._wall_clock() * 1000) - _MAX_SESSION_AGE_MS
+        oldest = int(self._wall_clock() * 1000) - MAX_AGE_MS
         rows = await first_read(self._api, "zuno_calls_load_cloudflare_sessions", _load, oldest)
         if self._loaded:  # a concurrent load got here first; later opens went into its copy
             return
@@ -309,11 +290,11 @@ class SFUHandler:
         try:
             response = await self._relay(call, call.body)
         except BaseException:
-            self._release(place, call.user_id)
+            self._cap.release(place, call.user_id)
             raise
         session_id = _session_id(response.body)
         if not 200 <= response.status < 300:
-            self._release(place, call.user_id)
+            self._cap.release(place, call.user_id)
         elif session_id is not None and session_id not in self._opened:
             await self._keep(session_id, call.user_id, place)
             self._api.run_as_background_process(
@@ -356,7 +337,7 @@ class SFUHandler:
     async def _due(self, user_id: str) -> tuple[list[str], list[str]]:
         over = await self._calls_over(user_id)
         mine = self._sessions.get(user_id, [])
-        oldest = int(self._wall_clock() * 1000) - _MAX_SESSION_AGE_MS
+        oldest = int(self._wall_clock() * 1000) - MAX_AGE_MS
         expired = [s for s in mine if self._opened[s].opened_at < oldest]
         kept = [s for s in mine if s not in over and s not in expired]
         excess = set(kept[: max(0, len(kept) - _SESSIONS_PER_USER)])
@@ -375,7 +356,7 @@ class SFUHandler:
         rooms: dict[str, list[tuple[str, str]]] = {}
         for session_id in self._sessions.get(user_id, []):
             session = self._opened[session_id]
-            if session.place and now_ms - session.opened_at >= _RESERVATION_SECONDS * 1000:
+            if session.place and now_ms - session.opened_at >= RESERVATION_SECONDS * 1000:
                 room_id, call_id = session.place
                 rooms.setdefault(room_id, []).append((session_id, call_id))
         over: set[str] = set()
@@ -383,7 +364,7 @@ class SFUHandler:
             state = await self._api.get_room_state(room_id, [("m.call.member", user_id)])
             member = state.get(("m.call.member", user_id))
             content = {} if member is None else member.content
-            over.update(s for s, call_id in sessions if not _entries(content, call_id))
+            over.update(s for s, call_id in sessions if not memberships(content, call_id))
         return over
 
     async def _retire(self, session_id: str) -> None:
@@ -391,7 +372,7 @@ class SFUHandler:
         try:
             await self._idle([session_id])
             await self._close(session_id)
-        except (SynapseError, UpstreamUnavailable):
+        except (CutOffFailed, UpstreamUnavailable):
             self._back_off(session_id)
             return
         finally:
@@ -480,7 +461,7 @@ class SFUHandler:
             for session_id in sessions:
                 await self._close(session_id, None if calls[session_id] == place else place)
         except UpstreamUnavailable:
-            raise _unfinished() from None
+            raise CutOffFailed() from None
 
     async def _idle(self, session_ids: list[str]) -> None:
         """Waits out the requests in flight on these sessions now; later ones may run on.
@@ -502,7 +483,7 @@ class SFUHandler:
             return
         content = _answer(state)
         if content is None:
-            raise _unfinished()
+            raise CutOffFailed()
         for resource in (_TRACKS, _DATA_CHANNELS):
             await self._close_open(session_id, content, resource, pulled_from)
 
@@ -515,7 +496,7 @@ class SFUHandler:
     ) -> None:
         listed = state.get(resource.entries, [])
         if not isinstance(listed, list):
-            raise _unfinished()
+            raise CutOffFailed()
         ids = [
             e[resource.id_key]
             for e in listed
@@ -528,19 +509,19 @@ class SFUHandler:
             return
         close = {resource.entries: [{resource.id_key: i} for i in ids], **resource.close_flags}
         closed = await self._request(
-            "PUT", f"{session_id}/{resource.close_route}", _dumps(close), "application/json"
+            "PUT", f"{session_id}/{resource.close_route}", json_bytes(close), "application/json"
         )
         content = _answer(closed)
         results = None if content is None else content.get(resource.entries)
         if not isinstance(results, list):
-            raise _unfinished()
+            raise CutOffFailed()
         done = {
             r.get(resource.id_key)
             for r in results
             if isinstance(r, dict) and r.get("errorCode") in (None, *resource.already_closed)
         }
         if not done.issuperset(ids):
-            raise _unfinished()
+            raise CutOffFailed()
 
     def _pulls_from(self, entry: Mapping[str, Any], place: Place) -> bool:
         remote = entry.get("sessionId")
@@ -555,68 +536,8 @@ class SFUHandler:
         if "room_id" not in call.query and "call_id" not in call.query:
             return None
         place = parse_place(call.query)
-        room_id, call_id = place
-        state = await self._api.get_room_state(
-            room_id, [("m.room.member", call.user_id), ("m.call.member", None)]
-        )
-        member = state.get(("m.room.member", call.user_id))
-        if member is None or member.content.get("membership") != "join":
-            raise SynapseError(403, "You are not in this room", Codes.FORBIDDEN)
-        now_ms = self._wall_clock() * 1000
-        in_call = {
-            state_key
-            for (event_type, state_key), event in state.items()
-            if event_type == "m.call.member" and _live(event.content, call_id, now_ms)
-        }
-        await self._removals.admit(place, call.user_id, bool(in_call), "sessions/new")
-
-        # No await from here to the reservation: Twisted runs nothing else in
-        # between, so two opens racing for the last place cannot both pass.
-        now = self._clock()
-        held = {
-            user: opened
-            for user, opened in self._reservations.get(place, {}).items()
-            if now - opened < _RESERVATION_SECONDS
-        }
-        # The caller never counts against themselves, so a rejoin always passes.
-        if len((in_call | held.keys()) - {call.user_id}) >= self._max:
-            CALL_FULL.inc()
-            raise SynapseError(
-                403,
-                "This call is full",
-                "IM.ZUNO.CALL_FULL",
-                additional_fields={"max_participants": self._max},
-            )
-        held[call.user_id] = now
-        self._reservations[place] = held
-        self._maybe_purge(now)
+        await self._cap.take(place, call.user_id, "sessions/new")
         return place
-
-    def _release(self, place: Place | None, user_id: str) -> None:
-        if place is None or place not in self._reservations:
-            return
-        held = self._reservations[place]
-        held.pop(user_id, None)
-        if not held:
-            del self._reservations[place]
-
-    def _maybe_purge(self, now: float) -> None:
-        # As RateLimiter: once the map has doubled, drop calls whose every
-        # reservation has expired.
-        if len(self._reservations) < self._purge_at:
-            return
-        for place in [
-            p
-            for p, held in self._reservations.items()
-            if all(now - opened >= _RESERVATION_SECONDS for opened in held.values())
-        ]:
-            del self._reservations[place]
-        self._purge_at = max(_PURGE_FLOOR, 2 * len(self._reservations))
-
-
-def _unfinished() -> SynapseError:
-    # The record stands and its refusals hold; the moderator's retry finishes the close.
-    return SynapseError(503, "Could not cut the removed user off yet", Codes.UNKNOWN)
 
 
 def _reactor() -> Any:

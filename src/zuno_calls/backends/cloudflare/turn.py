@@ -6,7 +6,7 @@ import json
 
 from ...config import CloudflareConfig
 from ...resource import Call, Reply, Route
-from ...upstream import TURN_RETRY, Upstream
+from ...upstream import SAFE_RETRY, Upstream
 
 ROUTES: tuple[Route, ...] = (("POST", ()),)
 
@@ -31,7 +31,7 @@ class TurnHandler:
             self._headers,
             self._body,
             api="turn",
-            retry=TURN_RETRY,
+            retry=SAFE_RETRY,
             timeout=self._timeout,
         )
         return Reply.relay(response)

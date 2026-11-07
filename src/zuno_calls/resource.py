@@ -65,6 +65,10 @@ def parse_place(query: Mapping[str, str]) -> Place:
     return room_id, call_id
 
 
+def json_bytes(content: object) -> bytes:
+    return json.dumps(content, separators=(",", ":")).encode()
+
+
 def json_object(body: bytes) -> dict[str, Any] | None:
     try:
         content = json.loads(body)
