@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zuno-calls"
-version = "0.4.1"
+version = "0.5.0"
 description = "Synapse module: Zuno Chat calls on Cloudflare Realtime or LiveKit"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
