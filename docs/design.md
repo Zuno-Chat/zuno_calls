@@ -77,7 +77,8 @@ The body must be a JSON object, else 400 `M_NOT_JSON`, and is relayed as parsed,
 |---|---|
 | Bound to a call the puller was removed from | The whole request is 403 `IM.ZUNO.CALL_REMOVED`: no honest client makes it |
 | Belongs to someone removed from its call, or from the puller's when it names none | That entry refused, `IM.ZUNO.CALL_REMOVED` |
-| Bound to another call than the puller's bound session, or unknown while the puller's is bound | That entry refused, `IM.ZUNO.TRACK_NOT_IN_CALL`, data channels included |
+| Bound to another call than the puller's bound session | That entry refused, `IM.ZUNO.TRACK_NOT_IN_CALL`, data channels included |
+| Unknown while the puller's is bound | That entry refused, Cloudflare's own `not_found_track_error`, data channels included: it is usually a peer who just hung up, which the app treats as a race, not a defect |
 | Anything else | Relayed |
 
 - A refused entry stays at its place in the list, in Cloudflare's own per-entry `errorCode`/`errorDescription` shape, and never fails the request, because the app rejoins on a failed pull and calls on without a refused channel; when every entry is refused, Cloudflare is not called.

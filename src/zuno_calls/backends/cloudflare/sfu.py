@@ -94,8 +94,13 @@ _PULLS: dict[tuple[str, ...], _Resource] = {
     ("datachannels", "new"): _DATA_CHANNELS,
 }
 NOT_IN_CALL = "IM.ZUNO.TRACK_NOT_IN_CALL"
+NOT_FOUND = "not_found_track_error"
 SWEEP_MS = 30_000
-_DESCRIPTIONS = {CALL_REMOVED: CALL_REMOVED_DESCRIPTION, NOT_IN_CALL: "Not in this call"}
+_DESCRIPTIONS = {
+    CALL_REMOVED: CALL_REMOVED_DESCRIPTION,
+    NOT_IN_CALL: "Not in this call",
+    NOT_FOUND: "Session not found",
+}
 
 # Cloudflare session ids are 32 hex characters; anything else that reaches the
 # upstream path could reshape an allowlisted route.
@@ -436,7 +441,7 @@ class SFUHandler:
         # Temporary, as the call cap: sessions from app releases up to v1.3.0
         # name no call, so a pull with an unbound side skips the binding check.
         if pulled is None:
-            return NOT_IN_CALL if place else None
+            return NOT_FOUND if place else None
         opener, remote_place = pulled.user_id, pulled.place
         if self._removals.has(remote_place, user_id):
             raise refusal(route)

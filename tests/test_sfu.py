@@ -539,9 +539,15 @@ async def test_a_removed_persons_track_is_refused_per_track_the_rest_relayed():
     assert refusals("tracks/new", "track") - before == 1
 
 
-@pytest.mark.parametrize("remote", ["a2", "unknown"])
+OUTSIDE_THE_CALL = [
+    ("a2", "IM.ZUNO.TRACK_NOT_IN_CALL", "Not in this call"),
+    ("unknown", "not_found_track_error", "Session not found"),
+]
+
+
+@pytest.mark.parametrize(("remote", "errcode", "description"), OUTSIDE_THE_CALL)
 @pytest_twisted.ensureDeferred
-async def test_a_track_outside_the_call_is_refused_per_track(remote):
+async def test_a_track_outside_the_call_is_refused_per_track(remote, errcode, description):
     handler, upstream, _ = await removed_from_call()
     await open_session(handler, upstream, "a2", ALICE, OTHER_CALL)
     reply = await handler(pull("b", (remote, "video")))
@@ -552,8 +558,8 @@ async def test_a_track_outside_the_call_is_refused_per_track(remote):
                 "location": "remote",
                 "sessionId": remote,
                 "trackName": "video",
-                "errorCode": "IM.ZUNO.TRACK_NOT_IN_CALL",
-                "errorDescription": "Not in this call",
+                "errorCode": errcode,
+                "errorDescription": description,
             }
         ],
     }
@@ -675,16 +681,16 @@ async def test_subscribing_to_a_peers_data_channel_in_the_call_is_relayed():
     assert json.loads(reply.body) == granted("a")
 
 
-@pytest.mark.parametrize("remote", ["a2", "unknown"])
+@pytest.mark.parametrize(("remote", "errcode", "description"), OUTSIDE_THE_CALL)
 @pytest_twisted.ensureDeferred
-async def test_a_data_channel_outside_the_call_is_refused_per_channel(remote):
+async def test_a_data_channel_outside_the_call_is_refused_per_channel(remote, errcode, description):
     handler, upstream, _ = await removed_from_call()
     await open_session(handler, upstream, "a2", ALICE, OTHER_CALL)
     upstream.reply(200, body=json.dumps(granted("a")).encode())
     reply = await handler(subscribe("b", remote, "a"))
     assert [c["sessionId"] for c in sent_channels(upstream)] == ["a"]
     assert json.loads(reply.body)["dataChannels"] == [
-        refused_channel(remote, "IM.ZUNO.TRACK_NOT_IN_CALL", "Not in this call"),
+        refused_channel(remote, errcode, description),
         *granted("a")["dataChannels"],
     ]
 
