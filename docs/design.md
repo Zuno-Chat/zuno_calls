@@ -251,4 +251,4 @@ modules:
 ## Tests
 
 - `make test`: unit tests against a fake Synapse module API and fake upstreams, plus a real local Twisted server for the upstream client.
-- `make e2e` (Docker, opt-in, never in CI): the module inside `synapse:v1.164.1` against a stub Cloudflare and LiveKit. It proves loading, config parsing, path registration, Synapse's auth, `config`, the call cap's room-state read, the rate limit, a LiveKit token and its removal, and a removal through real power levels and the real database followed by a refused rejoin.
+- `make e2e` (Docker, opt-in, never in CI): the module inside the Synapse release `tests/e2e/Dockerfile` names, against a stub Cloudflare and LiveKit. It proves loading, config parsing, path registration, Synapse's auth, `config`, the call cap's room-state read, the rate limit, a LiveKit token and its removal, and a removal through real power levels and the real database followed by a refused rejoin.

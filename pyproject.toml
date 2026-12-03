@@ -20,8 +20,8 @@ dependencies = [
 dev = [
   # Track the deployed image; move together with tests/e2e/Dockerfile and the
   # docker repo's synapse/Dockerfile FROM.
-  "matrix-synapse==1.164.1",
-  "Twisted==26.4.0",
+  "matrix-synapse==1.166.0",
+  "Twisted==26.10.0",
   "pytest>=8",
   "pytest-twisted>=1.14",
   "pytest-cov>=5",
